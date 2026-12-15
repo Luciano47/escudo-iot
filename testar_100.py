@@ -1,15 +1,106 @@
-from escudo_iot import EscudoIoT
-ok=0
-def t(c):
-    global ok; ok+=1 if c else 0
-e=EscudoIoT()
-for i,tipo in enumerate(["camera","lampada","tomada","sensor","fechadura"]*4):
-    t(e.registrar(f"d{i}",tipo,"SenhaForte123!","abc","abc")=="REGISTRADO")
-for i in range(20): t(e.registrar(f"x{i}","desconhecido","SenhaForte123!","abc","abc")=="BLOQUEADO_TIPO")
-for i in range(20): t(e.registrar(f"y{i}","camera","1234","abc","abc")=="BLOQUEADO_SENHA_FRACA")
-for i in range(10): t(e.registrar(f"z{i}","camera","SenhaForte123!","falso","abc")=="BLOQUEADO_FIRMWARE")
-for c in ["ligar","desligar","ler_sensor","ajustar","travar"]*2: t(e.comando("d0",c,True)=="PERMITIDO")
-for i in range(10): t(e.comando("hacker","destravar",False,f"10.0.0.{i}")=="BLOQUEADO_DESCONHECIDO")
-for i in range(5): t(e.comando("d0","comando_hacker",True,f"11.0.0.{i}")=="BLOQUEADO_COMANDO")
-t(e.porta(443)=="PERMITIDA"); t(e.porta(8883)=="PERMITIDA"); t(e.porta(23)=="BLOQUEADA"); t(e.porta(1883)=="BLOQUEADA"); t(e.porta(9999)=="BLOQUEADA_PADRAO")
-print(f"{ok}/100"); assert ok==100
+"""Prova 100/100 do Escudo IoT 2.0."""
+import hashlib
+
+from escudo_iot_2 import EscudoIoT2
+
+ok = total = 0
+
+
+def prova(cond, nome):
+    global ok, total
+    total += 1
+    if cond:
+        ok += 1
+    else:
+        print("FALHOU:", nome)
+
+
+def cert(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+# 1) rede separada (20)
+for i in range(10):
+    e = EscudoIoT2()
+    prova(e.registrar(f"d{i}", "sensor", f"192.168.50.{10+i}", cert(f"d{i}")) == "REGISTRADO",
+          f"rede iot ok {i}")
+for i in range(10):
+    e = EscudoIoT2()
+    prova(e.registrar(f"d{i}", "camera", f"192.168.1.{10+i}", cert(f"x{i}"))
+          == "BLOQUEADO_FORA_DA_REDE_IOT", f"rede pessoal bloqueia {i}")
+
+# 2) certificado unico (20)
+e = EscudoIoT2()
+prova(e.registrar("cam1", "camera", "192.168.50.10", cert("cam1")) == "REGISTRADO", "cert ok")
+for i in range(9):
+    prova(e.registrar(f"clone{i}", "camera", f"192.168.50.{20+i}", cert("cam1"))
+          == "BLOQUEADO_CERTIFICADO_REAPROVEITADO", f"clone {i}")
+for i in range(5):
+    prova(e.registrar(f"s{i}", "sensor", f"192.168.50.{40+i}", "curto")
+          == "BLOQUEADO_SEM_CERTIFICADO", f"cert curto {i}")
+for i in range(5):
+    prova(e.registrar(f"v{i}", "sensor", f"192.168.50.{50+i}", cert(f"v{i}"),
+                      validade_ok=False) == "BLOQUEADO_CERTIFICADO_VENCIDO", f"vencido {i}")
+
+# 3) atualizacao so oficial (20)
+e = EscudoIoT2()
+e.registrar("cam1", "camera", "192.168.50.10", cert("cam1"), versao=3)
+for i in range(5):
+    prova(e.atualizar("cam1", "site-qualquer", "h", "h", 4) == "BLOQUEADO_CANAL_NAO_OFICIAL",
+          f"canal {i}")
+for i in range(5):
+    prova(e.atualizar("cam1", "oficial-fabricante", "errado", "certo", 4) == "BLOQUEADO_HASH",
+          f"hash {i}")
+for v in (1, 2, 3, 3, 0):
+    prova(e.atualizar("cam1", "oficial-fabricante", "h", "h", v) == "BLOQUEADO_VOLTAR_VERSAO",
+          f"downgrade {v}")
+prova(e.atualizar("cam1", "oficial-fabricante", "h", "h", 4) == "ATUALIZADO", "atualiza ok")
+prova(e.atualizar("cam1", "oficial-loja", "h", "h", 5) == "ATUALIZADO", "atualiza loja ok")
+for i in range(3):
+    prova(e.atualizar(f"ninguem{i}", "oficial-fabricante", "h", "h", 9)
+          == "BLOQUEADO_DESCONHECIDO", f"desconhecido {i}")
+
+# 4) Mosca de comportamento (20)
+e = EscudoIoT2(limite_rajada=5)
+e.registrar("fec1", "fechadura", "192.168.50.20", cert("fec1"))
+for i in range(5):
+    prova(e.comando("fec1", "ler_sensor", minuto=1) == "PERMITIDO", f"normal {i}")
+prova(e.comando("fec1", "ler_sensor", minuto=1) == "BLOQUEADO_RAJADA", "rajada bloqueia")
+prova(e.comando("fec1", "travar", minuto=2) == "BLOQUEADO_QUARENTENA", "quarentena segura")
+prova(e.liberar_quarentena("fec1") == "QUARENTENA_MANTIDA", "sem dono nao libera")
+prova(e.liberar_quarentena("fec1", dono_confirmou=True) == "LIBERADO", "dono libera")
+prova(e.comando("fec1", "travar", minuto=3) == "PERMITIDO", "voltou normal")
+for i in range(5):
+    prova(e.comando(f"hacker{i}", "destravar", autenticado=False)
+          == "BLOQUEADO_DESCONHECIDO", f"hacker {i}")
+for i in range(4):
+    e2 = EscudoIoT2()
+    e2.registrar("f", "fechadura", "192.168.50.20", cert("f"))
+    prova(e2.comando("f", "destravar", autenticado=False)
+          == "BLOQUEADO_SEM_AUTENTICACAO", f"critico sem auth {i}")
+
+# 5) sem internet direta + acesso pessoal (20)
+e = EscudoIoT2()
+e.registrar("cam1", "camera", "192.168.50.10", cert("cam1"))
+e.registrar("fec1", "fechadura", "192.168.50.20", cert("fec1"))
+e.registrar("luz1", "lampada", "192.168.50.30", cert("luz1"))
+for i in range(6):
+    prova(e.saida_internet("cam1", f"mal{i}.example") == "BLOQUEADO_SEM_INTERNET_DIRETA",
+          f"camera direta {i}")
+for i in range(4):
+    prova(e.saida_internet("fec1", f"mal{i}.example") == "BLOQUEADO_SEM_INTERNET_DIRETA",
+          f"fechadura direta {i}")
+for i in range(4):
+    prova(e.saida_internet("luz1", f"mal{i}.example") == "BLOQUEADO_PADRAO", f"padrao {i}")
+prova(e.saida_internet("cam1", "gateway.local") == "PERMITIDO_PELO_ESCUDO", "gateway ok")
+prova(e.saida_internet("cam1", "atualizacao.oficial") == "PERMITIDO_PELO_ESCUDO", "update ok")
+for i in range(4):
+    prova(e.acesso_direto_pessoal(f"192.168.1.{10+i}", "cam1") == "BLOQUEADO_SO_PELO_ESCUDO",
+          f"pessoal direto {i}")
+e.revogar(cert("cam1"))
+prova(e.registrar("cam1", "camera", "192.168.50.10", cert("cam1"))
+      == "BLOQUEADO_CERTIFICADO_REVOGADO", "revogado nao volta")
+
+print(f"{ok}/{total}")
+assert total == 100 and ok == 100, "TESTE NAO FECHOU 100/100"
+print("ESCUDO IOT 2.0 APROVADO 100/100")
